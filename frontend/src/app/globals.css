@@ -1,0 +1,38 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-surface-border;
+  }
+  body {
+    @apply bg-surface text-text-primary antialiased;
+  }
+  ::-webkit-scrollbar {
+    @apply w-1.5;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-surface-border hover:bg-text-muted;
+  }
+  ::selection {
+    @apply bg-accent/30 text-accent-text;
+  }
+}
+
+@layer components {
+  .glass {
+    @apply border border-surface-border bg-surface-raised/80 backdrop-blur-xl;
+  }
+  .glow-accent {
+    box-shadow: 0 0 20px rgba(217, 119, 6, 0.12), 0 0 4px rgba(217, 119, 6, 0.08);
+  }
+  .gold-gradient {
+    @apply bg-gradient-to-br from-amber-500 via-amber-600 to-orange-700;
+  }
+}
