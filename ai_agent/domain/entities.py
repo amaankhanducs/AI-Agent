@@ -189,3 +189,17 @@ class RecentActivity:
     description: str = ""
     entity_id: str = ""
     created_at: datetime | None = None
+
+
+@dataclass
+class MCPServerEntity:
+    """MCP server configuration for an agent."""
+
+    id: int | None = None
+    agent_id: str = ""
+    server_name: str = ""
+    server_url: str = ""
+    tenant_id: str | None = None
+    is_connected: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None

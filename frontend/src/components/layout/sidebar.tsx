@@ -11,6 +11,7 @@ import {
     LogOut,
     ChevronLeft,
     Hexagon,
+    Plug,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/lib/stores/auth-store";
@@ -20,6 +21,7 @@ const navItems = [
     { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
     { href: "/agents", label: "Agents", icon: Bot },
     { href: "/chat", label: "Chat", icon: MessageSquare },
+    { href: "/mcp", label: "MCP Tools", icon: Plug },
     { href: "/documents", label: "Documents", icon: FileText },
     { href: "/settings", label: "Settings", icon: Settings },
 ];

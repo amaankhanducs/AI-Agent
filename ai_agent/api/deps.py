@@ -15,11 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_agent.application.agent_service import AgentService
 from ai_agent.application.chat_service import ChatService
 from ai_agent.application.document_service import DocumentService
+from ai_agent.application.mcp_service import MCPService
 from ai_agent.application.session_service import SessionService
 from ai_agent.application.stats_service import StatsService
 from ai_agent.application.user_service import UserService
 from ai_agent.domain.entities import UserEntity
 from ai_agent.domain.exceptions import AuthenticationError
+from ai_agent.infrastructure.adapters.mcp_adapter import MCPAdapter
 from ai_agent.infrastructure.adapters.milvus_adapter import MilvusVectorStoreAdapter
 from ai_agent.infrastructure.adapters.openai_embedding_adapter import OpenAIEmbeddingAdapter
 from ai_agent.infrastructure.adapters.openai_adapter import OpenAIAdapter
@@ -55,6 +57,7 @@ _encryption_service = FernetEncryptionService(
 _openai_adapter = OpenAIAdapter(api_key=settings.OPENAI_API_KEY)
 _embedding_adapter = OpenAIEmbeddingAdapter(api_key=settings.OPENAI_API_KEY, model=settings.DEFAULT_EMBEDDING_MODEL)
 _milvus_adapter = MilvusVectorStoreAdapter(host=settings.MILVUS_HOST, port=settings.MILVUS_PORT)
+_mcp_adapter = MCPAdapter()
 
 # ── Storage adapter: S3 if configured, local fallback otherwise ──────
 _PLACEHOLDER_KEYS = {"your-access-key", "your-secret-key", ""}
@@ -215,6 +218,7 @@ def get_chat_service(
         vector_store=_milvus_adapter,
         embedding_service=_embedding_adapter,
         prompt_builder=_prompt_builder,
+        mcp_provider=_mcp_adapter,
     )
 
 
@@ -256,3 +260,12 @@ def get_stats_service(
     message_repo = SQLMessageRepository(session)
     document_repo = SQLDocumentRepository(session)
     return StatsService(agent_repo, session_repo, message_repo, document_repo)
+
+
+def get_mcp_service() -> MCPService:
+    """Create an MCPService with injected dependencies.
+
+    Returns:
+        Configured MCPService instance.
+    """
+    return MCPService(_mcp_adapter)

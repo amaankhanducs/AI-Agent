@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+
 from ai_agent.domain.entities import (
     FeedbackEntity,
     MessageEntity,
@@ -9,7 +12,8 @@ from ai_agent.domain.entities import (
 )
 from ai_agent.domain.enums import ConversationRole
 from ai_agent.domain.exceptions import AuthorizationError, ConflictError, NotFoundError
-from ai_agent.domain.ports.llm_provider import ILLMProvider
+from ai_agent.domain.ports.llm_provider import ILLMProvider, LLMMessage
+from ai_agent.domain.ports.mcp_provider import IMCPProvider, MCPServerConfig
 from ai_agent.domain.ports.repositories import IAgentRepository, IMessageRepository, ISessionRepository
 from ai_agent.domain.ports.vector_store import IEmbeddingService, IVectorStore
 from ai_agent.infrastructure.logging import get_logger
@@ -48,6 +52,7 @@ class ChatService:
         vector_store: IVectorStore,
         embedding_service: IEmbeddingService,
         prompt_builder: PromptBuilder,
+        mcp_provider: IMCPProvider | None = None,
     ) -> None:
         self._session_repo = session_repo
         self._message_repo = message_repo
@@ -56,6 +61,7 @@ class ChatService:
         self._vector_store = vector_store
         self._embedding_service = embedding_service
         self._prompt_builder = prompt_builder
+        self._mcp_provider = mcp_provider
 
     async def send_message(
         self,
@@ -93,6 +99,14 @@ class ChatService:
             NotFoundError: If session, agent, or settings not found.
             ExternalServiceError: If LLM or vector store calls fail.
         """
+        # Check if this is an MCP command
+        if self._mcp_provider:
+            mcp_response = await self._handle_mcp_command(
+                user_message, session_id, conversation_id
+            )
+            if mcp_response:
+                return mcp_response
+
         # Step 1: Validate session exists
         session = await self._session_repo.get_by_session_id(session_id)
         if not session:
@@ -336,3 +350,304 @@ class ChatService:
 
         # Combine context + current question
         return " | ".join(context_parts) + " | " + user_message
+
+    async def _handle_mcp_command(
+        self,
+        user_message: str,
+        session_id: str,
+        conversation_id: str,
+    ) -> MessageEntity | None:
+        """Detect and handle MCP commands in chat.
+
+        Supports:
+        - Connect to MCP server (with URL detection)
+        - List tools
+        - Execute tool (with natural language)
+
+        Returns:
+            MessageEntity with MCP response if command detected, None otherwise.
+        """
+        if not self._mcp_provider:
+            return None
+
+        message_lower = user_message.lower().strip()
+
+        # Detect MCP connect command with URL
+        url_pattern = r'https?://[^\s]+'
+        urls = re.findall(url_pattern, user_message)
+        
+        if urls and any(keyword in message_lower for keyword in ['connect', 'mcp', 'server']):
+            return await self._handle_mcp_connect(urls[0], session_id, conversation_id)
+
+        # Detect list tools command
+        if any(phrase in message_lower for phrase in [
+            'list tools', 'show tools', 'available tools', 'what tools',
+            'list mcp tools', 'mcp tools'
+        ]):
+            return await self._handle_mcp_list_tools(session_id, conversation_id, user_message)
+
+        # Check if connected and if message might be a natural language tool request
+        is_connected = await self._mcp_provider.is_connected()
+        if is_connected:
+            # Detect execute tool command with explicit patterns
+            execute_patterns = [
+                r'execute\s+(?:tool\s+)?["\']?(\w+)["\']?',
+                r'run\s+(?:tool\s+)?["\']?(\w+)["\']?',
+                r'call\s+(?:tool\s+)?["\']?(\w+)["\']?',
+            ]
+            
+            for pattern in execute_patterns:
+                match = re.search(pattern, message_lower)
+                if match:
+                    tool_name = match.group(1)
+                    # Try to extract JSON arguments
+                    json_match = re.search(r'\{[^}]+\}', user_message)
+                    args = {}
+                    if json_match:
+                        try:
+                            args = json.loads(json_match.group(0))
+                        except json.JSONDecodeError:
+                            pass
+                    return await self._handle_mcp_execute_tool(
+                        tool_name, args, session_id, conversation_id, user_message
+                    )
+
+        return None
+
+    async def _handle_mcp_connect(
+        self,
+        server_url: str,
+        session_id: str,
+        conversation_id: str,
+    ) -> MessageEntity:
+        """Handle MCP server connection command."""
+        session = await self._session_repo.get_by_session_id(session_id)
+        next_counter = await self._message_repo.get_next_counter(conversation_id)
+
+        # Store user message
+        user_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.USER,
+            content=f"Connect to MCP server: {server_url}",
+            counter=next_counter,
+        )
+        await self._message_repo.create(user_msg)
+
+        try:
+            # Extract tenant ID from URL if present
+            tenant_match = re.search(r'tenant=([^&\s]+)', server_url)
+            tenant_id = tenant_match.group(1) if tenant_match else None
+
+            config = MCPServerConfig(
+                server_url=server_url,
+                tenant_id=tenant_id,
+            )
+            
+            success = await self._mcp_provider.connect(config)
+            
+            if success:
+                response_text = f"✅ **Successfully connected to MCP server!**\n\n📡 Server: `{server_url}`\n\nYou can now:\n- Ask me to 'list tools' to see available tools\n- Ask me to 'execute tool_name' to run a tool"
+            else:
+                response_text = f"❌ **Failed to connect to MCP server**\n\nServer: `{server_url}`\n\nPlease check the URL and try again."
+
+        except Exception as e:
+            response_text = f"❌ **Error connecting to MCP server**\n\n```\n{str(e)}\n```"
+            logger.error("mcp_connect_error", error=str(e))
+
+        # Store assistant response
+        assistant_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.ASSISTANT,
+            content=response_text,
+            counter=next_counter + 1,
+        )
+        return await self._message_repo.create(assistant_msg)
+
+    async def _handle_mcp_list_tools(
+        self,
+        session_id: str,
+        conversation_id: str,
+        user_message: str,
+    ) -> MessageEntity:
+        """Handle MCP list tools command using LLM for natural response."""
+        session = await self._session_repo.get_by_session_id(session_id)
+        agent_settings = await self._agent_repo.get_settings(session.agent_id)
+        next_counter = await self._message_repo.get_next_counter(conversation_id)
+
+        # Store user message
+        user_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.USER,
+            content=user_message,
+            counter=next_counter,
+        )
+        await self._message_repo.create(user_msg)
+
+        try:
+            is_connected = await self._mcp_provider.is_connected()
+            if not is_connected:
+                response_text = "I'm not currently connected to any MCP server. Please provide an MCP server URL to connect first."
+            else:
+                tools = await self._mcp_provider.list_tools()
+                
+                if not tools:
+                    response_text = "The connected MCP server doesn't have any tools available."
+                else:
+                    # Use LLM to format the tools list naturally
+                    tools_data = []
+                    for tool in tools:
+                        tools_data.append({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.input_schema.get('properties', {}),
+                            "required": tool.input_schema.get('required', [])
+                        })
+                    
+                    prompt = f"""The user asked: "{user_message}"
+
+I've retrieved the following tools from the connected MCP server:
+
+{json.dumps(tools_data, indent=2)}
+
+Please provide a helpful, conversational response listing these tools in a clear, formatted way. Include:
+- Tool names and descriptions
+- Parameter information if relevant
+- A friendly note on how to execute them
+
+Format your response in markdown with proper headings, lists, and formatting."""
+
+                    llm_messages = [
+                        LLMMessage(role="system", content="You are a helpful AI assistant that presents MCP tool information in a clear, user-friendly format."),
+                        LLMMessage(role="user", content=prompt)
+                    ]
+                    
+                    model_name = (
+                        agent_settings.llm_model.value
+                        if hasattr(agent_settings.llm_model, "value")
+                        else str(agent_settings.llm_model)
+                    )
+                    
+                    llm_response = await self._llm_provider.chat_completion(
+                        messages=llm_messages,
+                        model=model_name,
+                        temperature=0.7,
+                        max_tokens=1000,
+                    )
+                    
+                    response_text = llm_response.content
+
+        except Exception as e:
+            response_text = f"I encountered an error while listing the tools: {str(e)}"
+            logger.error("mcp_list_tools_error", error=str(e))
+
+        # Store assistant response
+        assistant_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.ASSISTANT,
+            content=response_text,
+            counter=next_counter + 1,
+        )
+        return await self._message_repo.create(assistant_msg)
+
+    async def _handle_mcp_execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict,
+        session_id: str,
+        conversation_id: str,
+        user_message: str,
+    ) -> MessageEntity:
+        """Handle MCP tool execution command using LLM for intelligent response formatting."""
+        session = await self._session_repo.get_by_session_id(session_id)
+        agent_settings = await self._agent_repo.get_settings(session.agent_id)
+        next_counter = await self._message_repo.get_next_counter(conversation_id)
+
+        # Store user message
+        user_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.USER,
+            content=user_message,
+            counter=next_counter,
+        )
+        await self._message_repo.create(user_msg)
+
+        try:
+            is_connected = await self._mcp_provider.is_connected()
+            if not is_connected:
+                response_text = "I'm not currently connected to any MCP server. Please connect to an MCP server first."
+            else:
+                result = await self._mcp_provider.execute_tool(tool_name, arguments)
+                
+                if result.success:
+                    # Use LLM to intelligently format the result
+                    result_data = result.result
+                    
+                    # Extract text content if it's in MCP format
+                    if isinstance(result_data, dict) and 'content' in result_data:
+                        content_items = result_data.get('content', [])
+                        if content_items and isinstance(content_items, list):
+                            text_content = content_items[0].get('text', '')
+                            try:
+                                # Try to parse if it's JSON string
+                                parsed_data = json.loads(text_content)
+                                result_data = parsed_data
+                            except (json.JSONDecodeError, TypeError):
+                                result_data = text_content
+                    
+                    prompt = f"""The user asked: "{user_message}"
+
+I executed the MCP tool "{tool_name}" with arguments: {json.dumps(arguments)}
+
+The tool returned the following data:
+{json.dumps(result_data, indent=2)}
+
+Please analyze this data and present it to the user in a clear, helpful, and well-formatted way. If it's tabular data (like employee records), format it as a markdown table. If it's a list, use proper formatting. Add relevant insights or summaries if appropriate.
+
+Be conversational and helpful. Format your response in markdown with proper headings, tables, lists, and formatting."""
+
+                    llm_messages = [
+                        LLMMessage(role="system", content="You are a helpful AI assistant that presents data from MCP tool executions in a clear, user-friendly format. You excel at formatting tabular data, JSON, and other structured information in an easy-to-read way."),
+                        LLMMessage(role="user", content=prompt)
+                    ]
+                    
+                    model_name = (
+                        agent_settings.llm_model.value
+                        if hasattr(agent_settings.llm_model, "value")
+                        else str(agent_settings.llm_model)
+                    )
+                    
+                    llm_response = await self._llm_provider.chat_completion(
+                        messages=llm_messages,
+                        model=model_name,
+                        temperature=0.7,
+                        max_tokens=2000,
+                    )
+                    
+                    response_text = llm_response.content
+                else:
+                    response_text = f"The tool execution failed with error: {result.error}"
+
+        except Exception as e:
+            response_text = f"I encountered an error while executing the tool: {str(e)}"
+            logger.error("mcp_execute_tool_error", tool_name=tool_name, error=str(e))
+
+        # Store assistant response
+        assistant_msg = MessageEntity(
+            session_id=session.id,  # type: ignore[arg-type]
+            agent_id=session.agent_id,
+            conversation_id=conversation_id,
+            role=ConversationRole.ASSISTANT,
+            content=response_text,
+            counter=next_counter + 1,
+        )
+        return await self._message_repo.create(assistant_msg)

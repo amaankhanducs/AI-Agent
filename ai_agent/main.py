@@ -13,6 +13,7 @@ from ai_agent.api.routes import (
     agent_routes,
     document_routes,
     health_routes,
+    mcp_routes,
     message_routes,
     session_routes,
     stats_routes,
@@ -102,6 +103,7 @@ def create_app() -> FastAPI:
     application.include_router(message_routes.router, prefix=api_prefix)
     application.include_router(document_routes.router, prefix=api_prefix)
     application.include_router(stats_routes.router, prefix=api_prefix)
+    application.include_router(mcp_routes.router, prefix=api_prefix)
 
     return application
 
